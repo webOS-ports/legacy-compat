@@ -1,0 +1,192 @@
+#!/bin/sh
+# mojo-framework-install - download HP Palm's Mojo frameworks when the owner
+# opts in, asking before the download and showing its progress through the
+# webOS notification service, the way widevine-install and pdk-install do.
+#
+# LuneOS ships only this installer. Mojo 1 and Mojo 2, with the LuneOS
+# adaptations, come from a release of webOS-ports/legacy-compat, pinned by
+# SHA-256 and size in /etc/mojo-framework/sources.conf (written by the
+# mojo-framework-installer recipe). legacy-fetch checks and unpacks them into
+# /var/lib/mojo-framework, which /usr/palm/frameworks/{mojo,mojo2,...} point at.
+#
+# Driven by two system preferences, and re-run by mojo-framework-install.path
+# whenever the preference store changes:
+#   enableLegacyMojo       - the owner ticked "classic webOS apps" in First Use
+#   mojoDownloadConfirmed  - the owner tapped "Download" in the prompt below
+# Once installed, an image update that pins another tarball installs it
+# without asking again.
+set -u
+
+CONF="${MOJO_SOURCES:-/etc/mojo-framework/sources.conf}"
+RUN="${MOJO_RUN:-/run/mojo-framework-install}"
+SRC_ID="MojoFrameworkInstall"
+TITLE="Classic webOS apps"
+log() { echo "mojo-framework-install: $*"; }
+
+if [ ! -r "$CONF" ]; then
+    log "no $CONF"; exit 1
+fi
+# shellcheck source=/dev/null
+. "$CONF"
+: "${MOJO_DEST:=/var/lib/mojo-framework}"
+: "${MOJO_FETCH:=/usr/libexec/mojo-framework/legacy-fetch}"
+: "${MOJO_URL:=}"
+: "${MOJO_SHA256:=}"
+: "${MOJO_SIZE:=0}"
+: "${MOJO_INSTALLED_MB:=10}"
+
+# --- webOS notifications (best-effort: they never fail the install) ----------
+_json() {
+    python3 -I -c '
+import json, sys
+a = sys.argv[1:]
+print(json.dumps({k: json.loads(v[1:]) if v.startswith("@") else v
+                  for k, v in zip(a[::2], a[1::2])}))' "$@" 2>/dev/null
+}
+_luna() { luna-send -n 1 "luna://$1" "$2" 2>/dev/null; }
+_pref() {
+    _luna com.palm.systemservice/getPreferences "$(_json keys "@[\"$1\"]")" \
+        | python3 -I -c 'import json,sys
+try: print(json.load(sys.stdin).get(sys.argv[1], ""))
+except Exception: print("")' "$1" 2>/dev/null
+}
+_is_true() { [ "$1" = "True" ] || [ "$1" = "true" ]; }
+_toast() { _luna com.webos.notification/createToast \
+    "$(_json sourceId "$SRC_ID" title "$TITLE" message "$1")" >/dev/null 2>&1 || true; }
+_close_alert() {
+    _id=$(cat "$RUN/alert" 2>/dev/null || true)
+    [ -n "$_id" ] && _luna com.webos.notification/closeAlert "$(_json alertId "$_id")" >/dev/null 2>&1
+    rm -f "$RUN/alert" 2>/dev/null || true
+}
+_alert() {
+    mkdir -p "$RUN" 2>/dev/null || true
+    _close_alert
+    _r=$(_luna com.webos.notification/createAlert \
+        "$(_json sourceId "$SRC_ID" title "$1" message "$2" buttons "@$3")")
+    printf '%s' "$_r" | sed -n 's/.*"alertId" *: *"\([^"]*\)".*/\1/p' > "$RUN/alert" 2>/dev/null || true
+}
+# The shared progress dashboard (org.webosports.app.progress) redraws from this
+# file, rewritten whole each time.
+#   _state <state> <percent|-1> <detail> <received> <total>
+_state() {
+    mkdir -p "$RUN" 2>/dev/null || true
+    python3 -I -c '
+import json, os, sys
+run, state, pct, detail, recv, tot, pid, title = sys.argv[1:9]
+st = {"state": state, "title": title, "pid": int(pid)}
+for k, v in (("percent", pct), ("received", recv), ("total", tot)):
+    try:
+        if int(v) >= 0 and (k != "total" or int(v) > 0):
+            st[k] = int(v)
+    except ValueError:
+        pass
+if detail:
+    st["detail"] = detail
+tmp = os.path.join(run, "progress.json.tmp")
+with open(tmp, "w") as f:
+    json.dump(st, f)
+os.replace(tmp, os.path.join(run, "progress.json"))
+' "$RUN" "$1" "${2:--1}" "${3:-}" "${4:-0}" "${5:-0}" "$$" "$TITLE" 2>/dev/null || true
+}
+_launch_dash() {
+    _luna com.webos.applicationManager/launch \
+        "$(_json id org.webosports.app.progress \
+                 params "@$(_json state "$RUN/progress.json")")" >/dev/null 2>&1 || true
+}
+
+# What is installed, against what this image pins.
+_installed_matches() {
+    python3 -I - "$MOJO_DEST/installed.json" "$MOJO_SHA256" <<'EOF' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        sys.exit(0 if json.load(f).get("sha256") == sys.argv[2].lower() else 1)
+except (OSError, ValueError, AttributeError):
+    sys.exit(1)
+EOF
+}
+
+# --- preconditions -------------------------------------------------------------
+_is_true "$(_pref enableLegacyMojo)" || { _close_alert; exit 0; }
+
+if [ -z "$MOJO_URL" ] || [ -z "$MOJO_SHA256" ] || [ ! -x "$MOJO_FETCH" ]; then
+    log "this image does not say where to download from ($CONF)"; exit 0
+fi
+
+if _installed_matches; then
+    _close_alert; log "already installed in $MOJO_DEST"; exit 0
+fi
+update=0
+[ -f "$MOJO_DEST/installed.json" ] && update=1
+
+# --- ask before the first download ---------------------------------------------
+if [ "$update" = 0 ] && ! _is_true "$(_pref mojoDownloadConfirmed)"; then
+    mobile=$(_luna com.palm.connectionmanager/getStatus '{}' | python3 -I -c 'import json,sys
+try:
+    n=json.load(sys.stdin)
+    print("1" if n.get("wan",{}).get("connected") is True and n.get("wifi",{}).get("state")!="connected" else "")
+except Exception: print("")' 2>/dev/null)
+    mb=$(( (MOJO_SIZE + 999999) / 1000000 ))
+    msg="LuneOS can download HP Palm's Mojo frameworks, which classic webOS apps are written in (about $mb MB, $MOJO_INSTALLED_MB MB once installed). They are proprietary to HP; your use of them is subject to HP's terms."
+    [ -n "$mobile" ] && msg="$msg You are on mobile data, so this may cost you."
+    dl_btn=$(_json label Download buttonType ok onclick "luna://com.palm.systemservice/setPreferences" params "@$(_json mojoDownloadConfirmed @true)")
+    no_btn=$(_json label "Not now" buttonType cancel onclick "luna://com.palm.systemservice/setPreferences" params "@$(_json enableLegacyMojo @false)")
+    _alert "Install support for classic webOS apps?" "$msg" "[$dl_btn, $no_btn]"
+    log "asked the owner to confirm the download"
+    exit 0
+fi
+
+# --- download, check and set up ------------------------------------------------
+mkdir -p "$RUN" 2>/dev/null || true
+if ! mkdir "$RUN/lock" 2>/dev/null; then
+    log "another install is already running"; exit 0
+fi
+cleanup() { rm -rf "$RUN/lock" 2>/dev/null || true; }
+trap cleanup EXIT INT TERM
+
+_close_alert
+log "installing into $MOJO_DEST"
+_state active 0 "" 0 0
+_launch_dash
+out="$RUN/fetch.log"
+: > "$out"
+fifo="$RUN/progress.fifo"
+rm -f "$fifo"; mkfifo "$fifo"
+"$MOJO_FETCH" --url "$MOJO_URL" --sha256 "$MOJO_SHA256" --size "$MOJO_SIZE" --dest "$MOJO_DEST" \
+    > "$fifo" 2>&1 &
+fpid=$!
+err=""
+while IFS= read -r line; do
+    case "$line" in
+        "progress "*)
+            set -f
+            # shellcheck disable=SC2086
+            set -- $line
+            set +f
+            detail=""
+            [ "$2" -ge 90 ] 2>/dev/null && detail="Installing"
+            _state active "$2" "$detail" "$3" "$4" ;;
+        "error "*) err="${line#error }"; echo "$line" >> "$out" ;;
+        *) echo "$line" >> "$out" ;;
+    esac
+done < "$fifo"
+wait "$fpid"; rc=$?
+rm -f "$fifo"
+sed 's/^/mojo-framework-install: /' "$out"
+
+if [ "$rc" -ne 0 ]; then
+    _state failed -1 "Could not be installed" 0 0
+    case "$err" in
+        *"could not fetch"*) _toast "Could not download the Mojo frameworks. Check your connection; it will try again." ;;
+        *) _toast "Support for classic webOS apps could not be installed." ;;
+    esac
+    log "failed: ${err:-exit $rc}"; exit 1
+fi
+
+_state "done" 100 "" 0 0
+if [ "$update" = 1 ]; then
+    _toast "Support for classic webOS apps was updated."
+else
+    _toast "Classic webOS apps can now be installed and run."
+fi
+log "done"

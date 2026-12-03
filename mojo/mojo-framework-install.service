@@ -1,0 +1,14 @@
+[Unit]
+Description=Install HP Palm's Mojo frameworks when the owner has opted in
+Documentation=https://github.com/webOS-ports/legacy-compat
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/usr/bin/mojo-framework-install-ifenabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mojo-framework-install-ifenabled
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

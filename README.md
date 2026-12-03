@@ -37,3 +37,27 @@ git -C mojo-framework archive --format=tar <commit> \
     mojo mojo2 mojocommon mojo.core prototype mojo-core.js \
     | xz -9e -T1 > mojo-framework-<commit>.tar.xz
 ```
+
+## The Mojo installer
+
+`mojo/` holds the on-device installer for the Mojo frameworks, packaged by
+meta-webos-ports's `mojo-framework-installer`:
+
+- `mojo-framework-install`: when the `enableLegacyMojo` preference is set (First
+  Use's "classic webOS apps"), asks once, shows the download on the progress
+  dashboard and installs the release's `mojo-framework-<commit>.tar.xz` into
+  `/var/lib/mojo-framework`, which `/usr/palm/frameworks/mojo` and its siblings
+  point at;
+- `legacy-fetch`: downloads one tarball, refuses it unless its size and
+  SHA-256 are the pinned ones, unpacks it with tarfile's "data" filter beside
+  the old tree and swaps it in when complete;
+- `mojo-framework-install-ifenabled`, `.path`, `.service`: run it when the
+  preference store changes and at each online boot.
+
+`python3 -I tests/test_mojo_install.py` tests both on a host, with `luna-send`
+replaced by a script; it needs no network or device.
+
+## Licence
+
+The code here is Apache-2.0 (`LICENSE`). The release assets are not covered
+by it: HP Palm's files are HP's, Debian's packages carry their own licences.

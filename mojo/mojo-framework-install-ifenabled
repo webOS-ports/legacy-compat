@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run the Mojo framework installer only if the owner opted in through First
+# Use's "classic webOS apps" choice (the enableLegacyMojo system preference).
+# Triggered by mojo-framework-install.path when the preference store changes,
+# and at each online boot by mojo-framework-install.service. The installer
+# itself is cheap when everything is already installed.
+set -eu
+
+p="$(luna-send -n 1 -f luna://com.palm.systemservice/getPreferences \
+        '{"keys":["enableLegacyMojo"]}' 2>/dev/null || true)"
+
+case "$p" in
+    *'"enableLegacyMojo":true'*|*'"enableLegacyMojo": true'*)
+        exec /usr/bin/mojo-framework-install ;;
+    *)
+        exit 0 ;;
+esac

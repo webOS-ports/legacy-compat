@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch for the classic webOS apps opt-in and install the Mojo frameworks
+Documentation=https://github.com/webOS-ports/legacy-compat
+
+[Path]
+# com.palm.systemservice/setPreferences persists here; First Use's choice and
+# the prompt's buttons change it.
+PathModified=/var/luna/preferences/systemprefs.db
+Unit=mojo-framework-install.service
+
+[Install]
+WantedBy=multi-user.target
