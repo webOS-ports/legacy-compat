@@ -1,6 +1,6 @@
 #!/bin/sh
-# mojo-framework-install - download HP Palm's Mojo frameworks when the owner
-# opts in, asking before the download and showing its progress through the
+# mojo-framework-install - download HP Palm's Mojo frameworks once the owner
+# has opted in and the download is confirmed, showing its progress through the
 # webOS notification service, the way widevine-install and pdk-install do.
 #
 # LuneOS ships only this installer. Mojo 1 and Mojo 2, with the LuneOS
@@ -12,7 +12,9 @@
 # Driven by two system preferences, and re-run by mojo-framework-install.path
 # whenever the preference store changes:
 #   enableLegacyMojo       - the owner ticked "classic webOS apps" in First Use
-#   mojoDownloadConfirmed  - the owner tapped "Download" in the prompt below
+#   mojoDownloadConfirmed  - the download was confirmed, by extras-confirm: on
+#                            Wi-Fi without asking, on mobile data in its one
+#                            prompt for all the proprietary extras
 # Once installed, an image update that pins another tarball installs it
 # without asking again.
 set -u
@@ -33,7 +35,6 @@ fi
 : "${MOJO_URL:=}"
 : "${MOJO_SHA256:=}"
 : "${MOJO_SIZE:=0}"
-: "${MOJO_INSTALLED_MB:=10}"
 
 # --- webOS notifications (best-effort: they never fail the install) ----------
 _json() {
@@ -57,13 +58,6 @@ _close_alert() {
     _id=$(cat "$RUN/alert" 2>/dev/null || true)
     [ -n "$_id" ] && _luna com.webos.notification/closeAlert "$(_json alertId "$_id")" >/dev/null 2>&1
     rm -f "$RUN/alert" 2>/dev/null || true
-}
-_alert() {
-    mkdir -p "$RUN" 2>/dev/null || true
-    _close_alert
-    _r=$(_luna com.webos.notification/createAlert \
-        "$(_json sourceId "$SRC_ID" title "$1" message "$2" buttons "@$3")")
-    printf '%s' "$_r" | sed -n 's/.*"alertId" *: *"\([^"]*\)".*/\1/p' > "$RUN/alert" 2>/dev/null || true
 }
 # The shared progress dashboard (org.webosports.app.progress) redraws from this
 # file, rewritten whole each time.
@@ -119,21 +113,55 @@ fi
 update=0
 [ -f "$MOJO_DEST/installed.json" ] && update=1
 
-# --- ask before the first download ---------------------------------------------
+# --- wait for the shared download confirmation ---------------------------------
+# One prompt for every proprietary extra is shown by extras-confirm, not here:
+# on Wi-Fi it confirms the download without asking, on mobile data it asks once
+# for all of them. The download waits until it sets mojoDownloadConfirmed. An
+# update (already confirmed once) is not gated on it.
 if [ "$update" = 0 ] && ! _is_true "$(_pref mojoDownloadConfirmed)"; then
-    mobile=$(_luna com.palm.connectionmanager/getStatus '{}' | python3 -I -c 'import json,sys
-try:
-    n=json.load(sys.stdin)
-    print("1" if n.get("wan",{}).get("connected") is True and n.get("wifi",{}).get("state")!="connected" else "")
-except Exception: print("")' 2>/dev/null)
-    mb=$(( (MOJO_SIZE + 999999) / 1000000 ))
-    msg="LuneOS can download HP Palm's Mojo frameworks, which classic webOS apps are written in (about $mb MB, $MOJO_INSTALLED_MB MB once installed). They are proprietary to HP; your use of them is subject to HP's terms."
-    [ -n "$mobile" ] && msg="$msg You are on mobile data, so this may cost you."
-    dl_btn=$(_json label Download buttonType ok onclick "luna://com.palm.systemservice/setPreferences" params "@$(_json mojoDownloadConfirmed @true)")
-    no_btn=$(_json label "Not now" buttonType cancel onclick "luna://com.palm.systemservice/setPreferences" params "@$(_json enableLegacyMojo @false)")
-    _alert "Install support for classic webOS apps?" "$msg" "[$dl_btn, $no_btn]"
-    log "asked the owner to confirm the download"
+    log "waiting for the shared download confirmation"
     exit 0
+fi
+
+# --- is this a good moment? ----------------------------------------------------
+# A download that did not get through exits with 75, and mojo-framework-install.service
+# runs this again later (RestartForceExitStatus). $RUN/retry holds how many
+# failed and on which network. A retry does not move to mobile data by itself:
+# on Wi-Fi the download was confirmed without asking, so nobody agreed to that.
+EX_RETRY=75
+MAX_TRIES=10
+_conn() {
+    _luna com.palm.connectionmanager/getStatus '{}' | python3 -I -c '
+import json, sys
+try:
+    n = json.load(sys.stdin)
+    if n.get("isInternetConnectionAvailable") is False:
+        print("none")
+    elif n.get("wifi", {}).get("state") == "connected":
+        print("wifi")
+    elif n.get("wan", {}).get("connected") is True:
+        print("mobile")
+    else:
+        print("unknown")
+except (ValueError, AttributeError):
+    print("unknown")' 2>/dev/null
+}
+_retry_later() {
+    mkdir -p "$RUN" 2>/dev/null || true
+    echo "$tries $1" > "$RUN/retry"
+    exit "$EX_RETRY"
+}
+tries=0; net=""
+[ -r "$RUN/retry" ] && read -r tries net < "$RUN/retry"
+case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+conn=$(_conn)
+if [ "$conn" = none ]; then
+    log "no internet connection; trying again later"
+    _retry_later "${net:-wifi}"
+fi
+if [ "$conn" = mobile ] && [ -n "$net" ] && [ "$net" != mobile ]; then
+    log "on mobile data now; waiting for Wi-Fi"
+    _retry_later "$net"
 fi
 
 # --- download, check and set up ------------------------------------------------
@@ -177,13 +205,20 @@ sed 's/^/mojo-framework-install: /' "$out"
 if [ "$rc" -ne 0 ]; then
     _state failed -1 "Could not be installed" 0 0
     case "$err" in
-        *"could not fetch"*) _toast "Could not download the Mojo frameworks. Check your connection; it will try again." ;;
+        *"could not fetch"*)
+            tries=$((tries + 1))
+            [ "$tries" -eq 1 ] && _toast "Could not download the Mojo frameworks. Check your connection; it will try again."
+            log "download failed (try $tries): ${err:-exit $rc}"
+            [ "$tries" -lt "$MAX_TRIES" ] && _retry_later "$conn"
+            rm -f "$RUN/retry"
+            exit 1 ;;
         *) _toast "Support for classic webOS apps could not be installed." ;;
     esac
     log "failed: ${err:-exit $rc}"; exit 1
 fi
 
 _state "done" 100 "" 0 0
+rm -f "$RUN/retry"
 if [ "$update" = 1 ]; then
     _toast "Support for classic webOS apps was updated."
 else
